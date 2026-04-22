@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 if TYPE_CHECKING:
     import pathlib
 
@@ -92,7 +94,8 @@ def parse_vents_file_to_dict(file_content: str) -> dict[int, dict[str, VentsValu
             continue
         try:
             key, value = line.split(maxsplit=1)
-        except Exception as _e:  # noqa: S112
+        except ValueError:
+            logger.debug(f"Skipping unparseable .vents line in block {block_id}: {line!r}")
             continue
         key = key.strip()
         value = value.strip()

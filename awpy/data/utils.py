@@ -1,12 +1,33 @@
 """Manages data folders for Awpy."""
 
 import zipfile
+from pathlib import Path, PurePosixPath
 
 import requests
 import tqdm
 from loguru import logger
 
 from awpy.data import AWPY_DATA_DIR
+
+
+def _safe_extract(zip_ref: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Extract a ZIP archive, rejecting entries that would escape dest_dir.
+
+    Why: zipfile.extractall does not guard against absolute paths or ".."
+    traversal (zip slip). A compromised mirror could otherwise write files
+    anywhere the process can reach.
+    """
+    dest_root = dest_dir.resolve()
+    for member in zip_ref.namelist():
+        member_path = PurePosixPath(member)
+        if member_path.is_absolute() or ".." in member_path.parts:
+            unsafe_member_err_msg = f"Unsafe path in archive: {member}"
+            raise ValueError(unsafe_member_err_msg)
+        resolved = (dest_root / member).resolve()
+        if dest_root not in resolved.parents and resolved != dest_root:
+            escapes_err_msg = f"Archive entry escapes destination: {member}"
+            raise ValueError(escapes_err_msg)
+    zip_ref.extractall(dest_dir)
 
 
 def create_data_dir_if_not_exists() -> None:
@@ -43,7 +64,7 @@ def fetch_resource(resource: str, patch: int, filetype: str = ".zip") -> None:
 
     # Fetch the resource
     resource_url = f"https://awpycs.com/{patch}/{resource}{filetype}"
-    response = requests.get(resource_url, stream=True, timeout=300)
+    response = requests.get(resource_url, stream=True, timeout=60, verify=True)
     if not response.ok:
         bad_resp_err_msg = f"Failed to fetch {resource_url}: {response.status_code}"
         raise requests.HTTPError(bad_resp_err_msg)
@@ -68,9 +89,9 @@ def fetch_resource(resource: str, patch: int, filetype: str = ".zip") -> None:
     if filetype == ".zip":
         try:
             with zipfile.ZipFile(resource_path, "r") as zip_ref:
-                zip_ref.extractall(resource_dir)
+                _safe_extract(zip_ref, resource_dir)
             logger.success(f"Extracted contents of {resource_path} to {resource_dir}")
-        except zipfile.BadZipFile as e:
+        except (zipfile.BadZipFile, ValueError) as e:
             logger.error(f"Failed to unzip {resource_path}: {e}")
             return
         resource_path.unlink()
