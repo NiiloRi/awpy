@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -21,68 +22,94 @@ import awpy.parsers.ticks
 import awpy.parsers.utils
 
 PROP_WARNING_LIMIT = 40
-DEFAULT_PLAYER_PROPS = [
-    "team_name",
-    "team_clan_name",
-    "X",
-    "Y",
-    "Z",
-    "last_place_name",
-    "velocity_X",
-    "velocity_Y",
-    "velocity_Z",
-    "pitch",
-    "yaw",
-    "health",
-    "armor_value",
-    "inventory",
-    "current_equip_value",
-    "has_defuser",
-    "has_helmet",
-    "flash_duration",
-    "accuracy_penalty",
-    "zoom_lvl",
-    "ping",
-]
 
-DEFAULT_WORLD_PROPS = [
-    "game_time",
-    "is_bomb_planted",
-    "which_bomb_zone",
-    "is_freeze_period",
-    "is_warmup_period",
-    "is_terrorist_timeout",
-    "is_ct_timeout",
-    "is_technical_timeout",
-    "is_waiting_for_resume",
-    "is_match_started",
-    "game_phase",
-]
 
-DEFAULT_EVENT_LIST = [
-    "round_freeze_end",  # Freeze time ends
-    "round_officially_ended",  # Round officially declared over
-    "round_start",  # Round start (not shown in list_game_events)
-    "round_end",  # Round end (not shown in list_game_events)
-    "player_spawn",  # Players spawn
-    "player_given_c4",  # C4 is given to a player
-    "bomb_pickup",  # Bomb is picked up
-    "item_pickup",  # Items are picked up
-    "weapon_fire",  # Weapon is fired
-    "player_sound",  # Player makes a sound
-    "player_hurt",  # Player takes damage
-    "player_death",  # Player died
-    "bomb_dropped",  # Bomb is dropped
-    "bomb_planted",  # Bomb is planted
-    "bomb_defused",  # Bomb is defused
-    "bomb_exploded",  # Bomb explodes
-    "flashbang_detonate",  # Flashbang detonates
-    "hegrenade_detonate",  # HE grenade detonates
-    "smokegrenade_detonate",  # Smoke grenade detonates
-    "smokegrenade_expired",  # Smoke dissipates
-    "inferno_startburn",  # Molotov/Incendiary starts burning
-    "inferno_expire",  # Molotov/Incendiary burn ends
-]
+@dataclass(frozen=True)
+class DemoParseDefaults:
+    """Single source of truth for the defaults used by :meth:`Demo.parse`.
+
+    Centralizing the defaults here avoids keeping several overlapping lists
+    in sync across the module.
+
+    Attributes:
+        events: Game events requested via ``DemoParser.parse_events``. The
+            ``round_start`` and ``round_end`` events are handled separately
+            inside :meth:`Demo.parse_events` and therefore are not part of
+            this list.
+        player_props: Player-specific properties that :meth:`Demo.parse`
+            always includes when extracting ticks. Any user-supplied
+            ``player_props`` are merged on top.
+        world_props: Additional (world/state) properties used by
+            :meth:`Demo.parse` to compute valid in-play ticks.
+    """
+
+    events: tuple[str, ...]
+    player_props: tuple[str, ...]
+    world_props: tuple[str, ...]
+
+
+DEFAULT_PARSE_DEFAULTS = DemoParseDefaults(
+    events=(
+        "round_freeze_end",  # Freeze time ends
+        "round_officially_ended",  # Round officially declared over
+        "player_spawn",  # Players spawn
+        "player_given_c4",  # C4 is given to a player
+        "bomb_pickup",  # Bomb is picked up
+        "item_pickup",  # Items are picked up
+        "weapon_fire",  # Weapon is fired
+        "player_sound",  # Player makes a sound
+        "player_hurt",  # Player takes damage
+        "player_death",  # Player died
+        "bomb_dropped",  # Bomb is dropped
+        "bomb_planted",  # Bomb is planted
+        "bomb_defused",  # Bomb is defused
+        "bomb_exploded",  # Bomb explodes
+        "flashbang_detonate",  # Flashbang detonates
+        "hegrenade_detonate",  # HE grenade detonates
+        "smokegrenade_detonate",  # Smoke grenade detonates
+        "smokegrenade_expired",  # Smoke dissipates
+        "inferno_startburn",  # Molotov/Incendiary starts burning
+        "inferno_expire",  # Molotov/Incendiary burn ends
+    ),
+    player_props=(
+        "last_place_name",
+        "X",
+        "Y",
+        "Z",
+        "health",
+        "team_name",
+    ),
+    world_props=(
+        "game_time",
+        "is_bomb_planted",
+        "which_bomb_zone",
+        "is_freeze_period",
+        "is_warmup_period",
+        "is_terrorist_timeout",
+        "is_ct_timeout",
+        "is_technical_timeout",
+        "is_waiting_for_resume",
+        "is_match_started",
+        "game_phase",
+    ),
+)
+
+# Backward-compatible module-level aliases. All are derived from
+# ``DEFAULT_PARSE_DEFAULTS`` so there is exactly one source of truth.
+#
+# Note (conservative reconciliation of prior mismatches):
+#   * ``DEFAULT_EVENT_LIST`` previously contained ``round_start`` and
+#     ``round_end``. Those two events are always requested separately inside
+#     :meth:`Demo.parse_events`, so passing them via the events list was
+#     redundant. They are no longer included here to match the events list
+#     actually consumed by :meth:`Demo.parse`.
+#   * ``DEFAULT_PLAYER_PROPS`` previously exposed an extended 21-item list
+#     that was never used internally. The actual default applied by
+#     :meth:`Demo.parse` is the smaller core list. This alias now reflects
+#     that real default.
+DEFAULT_EVENT_LIST: list[str] = list(DEFAULT_PARSE_DEFAULTS.events)
+DEFAULT_PLAYER_PROPS: list[str] = list(DEFAULT_PARSE_DEFAULTS.player_props)
+DEFAULT_WORLD_PROPS: list[str] = list(DEFAULT_PARSE_DEFAULTS.world_props)
 
 
 class Demo:
@@ -201,10 +228,11 @@ class Demo:
         This comprehensive parsing method processes the demo file in several stages:
           1. It extracts event data for a specified set of events (or a default set if None is provided).
           2. It creates a rounds DataFrame from the event data.
-          3. It extracts and filters valid in-play ticks.
-          4. It parses player-specific tick data.
-          5. It parses grenade events.
-          6. It filters the data to include only valid ticks during match play.
+          3. It performs a single tick parse that requests both player and world/state
+             properties; it then derives the valid in-play ticks (from the world columns)
+             and the final ``self.ticks`` frame (player columns only).
+          4. It parses grenade events.
+          5. It filters the data to include only valid ticks during match play.
 
 
         Args:
@@ -219,8 +247,8 @@ class Demo:
         start = time.perf_counter()
         logger.debug(f"Starting to parse {self.path}")
 
-        # Get player props
-        player_props = ["last_place_name", "X", "Y", "Z", "health", "team_name"] + (
+        # Merge caller-supplied player props with the core defaults.
+        player_props = list(DEFAULT_PARSE_DEFAULTS.player_props) + (
             player_props if player_props is not None else []
         )
         player_props = list(set(player_props))
@@ -233,28 +261,28 @@ class Demo:
             other_props=other_props,
         )
 
-        # Get rounds and in-play ticks
+        # Rounds
         self.rounds = awpy.parsers.rounds.create_round_df(self.events)
-        self.in_play_ticks = awpy.parsers.ticks.get_valid_ticks(
-            self.parse_ticks(
-                other_props=[
-                    "game_time",
-                    "is_bomb_planted",
-                    "which_bomb_zone",
-                    "is_freeze_period",
-                    "is_warmup_period",
-                    "is_terrorist_timeout",
-                    "is_ct_timeout",
-                    "is_technical_timeout",
-                    "is_waiting_for_resume",
-                    "is_match_started",
-                    "game_phase",
-                ]
-            )
-        )
 
-        # Parse, filter, and apply round number to ticks
-        self.ticks = self.parse_ticks(player_props=player_props)
+        # Parse ticks ONCE: request player props and world/state props together.
+        # We then derive both the valid in-play ticks (needs the world-state
+        # columns) and the final ``self.ticks`` (player columns only) from this
+        # single DataFrame, avoiding the previous double-parse.
+        world_props = list(DEFAULT_PARSE_DEFAULTS.world_props)
+        combined_props = list(set(player_props + world_props))
+        combined_ticks = self.parse_ticks(player_props=combined_props)
+
+        # Derive valid in-play ticks from the world-state columns in the
+        # combined frame. ``get_valid_ticks`` already deduplicates by tick, so
+        # having one row per player per tick here is harmless.
+        self.in_play_ticks = awpy.parsers.ticks.get_valid_ticks(combined_ticks)
+
+        # Drop the world-state helper columns so ``self.ticks`` keeps its
+        # previous shape (player props only). Columns explicitly requested via
+        # ``player_props`` are preserved even if they happen to collide with
+        # world-state names.
+        world_only_cols = [c for c in world_props if c not in player_props and c in combined_ticks.columns]
+        self.ticks = combined_ticks.drop(world_only_cols)
         self.ticks = self.ticks.filter(pl.col("tick").is_in(self.in_play_ticks))
         self.ticks = awpy.parsers.rounds.apply_round_num(df=self.ticks, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
@@ -267,6 +295,9 @@ class Demo:
         self.grenades = awpy.parsers.rounds.apply_round_num(
             df=self.grenades, rounds_df=self.rounds, tick_col="tick"
         ).filter(pl.col("round_num").is_not_null())
+        self.grenades = awpy.parsers.utils.assign_event_id(
+            self.grenades, sort_by=["tick", "thrower_steamid", "entity_id"]
+        )
 
         logger.success(f"Finished parsing {self.path}, took {time.perf_counter() - start:.2f} seconds")
 
@@ -276,6 +307,8 @@ class Demo:
 
         Inferno events are derived from the "inferno_startburn" and "inferno_expire" events.
         The effective duration is computed as tickrate multiplied by inferno_duration (in seconds).
+        Each row is tagged with a stable ``event_id`` (0-indexed) that is deterministic
+        for a given demo.
 
         Returns:
             pl.DataFrame: A DataFrame containing inferno event data.
@@ -288,9 +321,10 @@ class Demo:
         ends = awpy.parsers.utils.get_event_from_parsed_events(self.events, "inferno_expire")
         duration_in_ticks = self.tickrate * self.inferno_duration
         infernos = awpy.parsers.grenades.parse_timed_grenade_entity(starts, ends, duration_in_ticks)
-        return awpy.parsers.rounds.apply_round_num(df=infernos, rounds_df=self.rounds, tick_col="start_tick").filter(
-            pl.col("round_num").is_not_null()
-        )
+        infernos = awpy.parsers.rounds.apply_round_num(
+            df=infernos, rounds_df=self.rounds, tick_col="start_tick"
+        ).filter(pl.col("round_num").is_not_null())
+        return awpy.parsers.utils.assign_event_id(infernos, sort_by=["start_tick", "entity_id"])
 
     @cached_property
     def smokes(self) -> pl.DataFrame:
@@ -298,6 +332,8 @@ class Demo:
 
         Smoke events are derived from the "smokegrenade_detonate" and "smokegrenade_expired" events.
         The effective duration is computed as tickrate multiplied by smoke_duration (in seconds).
+        Each row is tagged with a stable ``event_id`` (0-indexed) that is deterministic
+        for a given demo.
 
         Returns:
             pl.DataFrame: A DataFrame containing smoke grenade event data.
@@ -310,9 +346,10 @@ class Demo:
         ends = awpy.parsers.utils.get_event_from_parsed_events(self.events, "smokegrenade_expired")
         duration_in_ticks = self.tickrate * self.smoke_duration
         smokes = awpy.parsers.grenades.parse_timed_grenade_entity(starts, ends, duration_in_ticks)
-        return awpy.parsers.rounds.apply_round_num(df=smokes, rounds_df=self.rounds, tick_col="start_tick").filter(
-            pl.col("round_num").is_not_null()
-        )
+        smokes = awpy.parsers.rounds.apply_round_num(
+            df=smokes, rounds_df=self.rounds, tick_col="start_tick"
+        ).filter(pl.col("round_num").is_not_null())
+        return awpy.parsers.utils.assign_event_id(smokes, sort_by=["start_tick", "entity_id"])
 
     @cached_property
     def kills(self) -> pl.DataFrame:
@@ -320,7 +357,9 @@ class Demo:
 
         This property extracts the 'player_death' events from the parsed events dictionary,
         and then processes these events using the awpy.parsers.events.parse_kills function to
-        create a standardized DataFrame of kill data.
+        create a standardized DataFrame of kill data. Each row is tagged with a stable
+        ``event_id`` (0-indexed) suitable as a join key for downstream analytics such as
+        trade detection.
 
         Returns:
             pl.DataFrame: A DataFrame containing kill event data.
@@ -331,8 +370,11 @@ class Demo:
         """
         kills = awpy.parsers.utils.get_event_from_parsed_events(self.events, "player_death")
         kills = awpy.parsers.events.parse_kills(kills)
-        return awpy.parsers.rounds.apply_round_num(df=kills, rounds_df=self.rounds, tick_col="tick").filter(
+        kills = awpy.parsers.rounds.apply_round_num(df=kills, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
+        )
+        return awpy.parsers.utils.assign_event_id(
+            kills, sort_by=["tick", "victim_steamid", "attacker_steamid"]
         )
 
     @cached_property
@@ -341,7 +383,9 @@ class Demo:
 
         This property extracts the 'player_hurt' events from the parsed events dictionary,
         and then processes these events using the awpy.parsers.events.parse_damages function to
-        create a standardized DataFrame of damage (player hurt) data.
+        create a standardized DataFrame of damage (player hurt) data. Each row is tagged with
+        a stable ``event_id`` (0-indexed) suitable as a join key for downstream duel / damage
+        chain analytics.
 
         Returns:
             pl.DataFrame: A DataFrame containing damage event data.
@@ -352,8 +396,11 @@ class Demo:
         """
         damages = awpy.parsers.utils.get_event_from_parsed_events(self.events, "player_hurt")
         damages = awpy.parsers.events.parse_damages(damages)
-        return awpy.parsers.rounds.apply_round_num(df=damages, rounds_df=self.rounds, tick_col="tick").filter(
+        damages = awpy.parsers.rounds.apply_round_num(df=damages, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
+        )
+        return awpy.parsers.utils.assign_event_id(
+            damages, sort_by=["tick", "victim_steamid", "attacker_steamid", "hitgroup"]
         )
 
     @cached_property
@@ -364,6 +411,7 @@ class Demo:
         These events are processed using the awpy.parsers.events.parse_footsteps function,
         which standardizes the data for further analysis. The resulting DataFrame typically
         contains details such as the position and timing of player sounds (often corresponding to footsteps).
+        Each row is tagged with a stable ``event_id`` (0-indexed).
 
         Returns:
             pl.DataFrame: A DataFrame containing footstep event data.
@@ -374,9 +422,10 @@ class Demo:
         """
         footsteps = awpy.parsers.utils.get_event_from_parsed_events(self.events, "player_sound")
         footsteps = awpy.parsers.events.parse_footsteps(footsteps)
-        return awpy.parsers.rounds.apply_round_num(df=footsteps, rounds_df=self.rounds, tick_col="tick").filter(
+        footsteps = awpy.parsers.rounds.apply_round_num(df=footsteps, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
         )
+        return awpy.parsers.utils.assign_event_id(footsteps, sort_by=["tick", "player_steamid"])
 
     @cached_property
     def shots(self) -> pl.DataFrame:
@@ -386,7 +435,7 @@ class Demo:
         These events are processed using the awpy.parsers.events.parse_shots function,
         which organizes the weapon fire events into a standardized format suitable for analysis.
         The resulting DataFrame typically includes details such as the weapon used and the time
-        of the shot.
+        of the shot. Each row is tagged with a stable ``event_id`` (0-indexed).
 
         Returns:
             pl.DataFrame: A DataFrame containing shot event data.
@@ -397,9 +446,10 @@ class Demo:
         """
         shots = awpy.parsers.utils.get_event_from_parsed_events(self.events, "weapon_fire")
         shots = awpy.parsers.events.parse_shots(shots)
-        return awpy.parsers.rounds.apply_round_num(df=shots, rounds_df=self.rounds, tick_col="tick").filter(
+        shots = awpy.parsers.rounds.apply_round_num(df=shots, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
         )
+        return awpy.parsers.utils.assign_event_id(shots, sort_by=["tick", "player_steamid", "weapon"])
 
     @cached_property
     def bomb(self) -> pl.DataFrame:
@@ -412,6 +462,7 @@ class Demo:
         during active gameplay are included.
 
         The resulting DataFrame typically contains columns such as:
+        - event_id: Stable 0-indexed identifier for the bomb event in this demo.
         - tick: The tick at which the bomb event occurred.
         - status: The bomb event status (e.g., "dropped", "carried", "planted", or "detonated").
         - Position coordinates (x, y, z) of the bomb, derived from tick data.
@@ -426,9 +477,10 @@ class Demo:
             KeyError: If the necessary bomb event data is missing from the parsed events.
         """
         bomb = awpy.parsers.bomb.parse_bomb(self.events, self.in_play_ticks)
-        return awpy.parsers.rounds.apply_round_num(df=bomb, rounds_df=self.rounds, tick_col="tick").filter(
+        bomb = awpy.parsers.rounds.apply_round_num(df=bomb, rounds_df=self.rounds, tick_col="tick").filter(
             pl.col("round_num").is_not_null()
         )
+        return awpy.parsers.utils.assign_event_id(bomb, sort_by=["tick", "event", "steamid"])
 
     @cached_property
     def player_round_totals(self) -> pl.DataFrame:
@@ -494,32 +546,13 @@ class Demo:
 
         This default list includes key events such as round events, player actions,
         bomb events, and grenade detonations that are typically of interest when analyzing a demo.
+        The values are sourced from :data:`DEFAULT_PARSE_DEFAULTS` so that every
+        parse-default list has a single source of truth.
 
         Returns:
             list[str]: A list of default event names.
         """
-        return [
-            "round_freeze_end",  # Freeze time ends
-            "round_officially_ended",  # Round officially declared over
-            "player_spawn",  # Players spawn
-            "player_given_c4",  # C4 is given to a player
-            "bomb_pickup",  # Bomb is picked up
-            "item_pickup",  # Items are picked up
-            "weapon_fire",  # Weapon is fired
-            "player_sound",  # Player makes a sound
-            "player_hurt",  # Player takes damage
-            "player_death",  # Player died
-            "bomb_dropped",  # Bomb is dropped
-            "bomb_planted",  # Bomb is planted
-            "bomb_defused",  # Bomb is defused
-            "bomb_exploded",  # Bomb explodes
-            "flashbang_detonate",  # Flashbang detonates
-            "hegrenade_detonate",  # HE grenade detonates
-            "smokegrenade_detonate",  # Smoke grenade detonates
-            "smokegrenade_expired",  # Smoke dissipates
-            "inferno_startburn",  # Molotov/Incendiary starts burning
-            "inferno_expire",  # Molotov/Incendiary burn ends
-        ]
+        return list(DEFAULT_PARSE_DEFAULTS.events)
 
     @property
     def detected_events(self) -> list[str]:

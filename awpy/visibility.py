@@ -1,16 +1,44 @@
 """Module for calculating visibility.
 
 Reference: https://github.com/AtomicBool/cs2-map-parser
+
+The module exposes two cooperating layers:
+
+* A **geometry layer** — the ``VisibilityChecker`` class plus its
+  ``is_visible(start, end)`` boolean API. This is the original
+  single-ray-cast engine and its behaviour is unchanged.
+* An **analysis layer** — built on top of the geometry layer to make pro
+  demo analytics easier:
+
+    * :meth:`VisibilityChecker.batch_is_visible` — a list-of-bool convenience
+      wrapper for many pairs.
+    * :meth:`VisibilityChecker.visibility_info` — returns a list of
+      :class:`VisibilityResult` dataclasses with caller-supplied metadata
+      so batch results can be linked back to their source rows.
+    * :meth:`VisibilityChecker.mutual_visibility` — convenience helper for
+      "a sees b AND b sees a". See the method docstring for the honest
+      note that, in this first version, the check is geometrically
+      symmetric.
+    * :meth:`VisibilityChecker.player_visibility` — returns a
+      :class:`PlayerVisibilityResult` for two players at one moment,
+      optionally probing multiple body sample points (``head``, ``chest``,
+      ``pelvis``, ``feet``).
+
+The analysis layer intentionally keeps the geometry layer untouched so the
+existing boolean API stays bit-for-bit backwards compatible.
 """
 
 from __future__ import annotations
 
 import pathlib
 import struct
-from dataclasses import dataclass
-from typing import Literal, overload
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from loguru import logger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
 
 import awpy.vector
 
@@ -563,6 +591,89 @@ class BVHNode:
         self.right = right
 
 
+# ---------------------------------------------------------------------------
+# Analysis-layer dataclasses and constants
+# ---------------------------------------------------------------------------
+
+
+# Approximate vertical offsets (Source 2 units) above a player's foot
+# position for the standard CS2 standing model. Used by
+# :meth:`VisibilityChecker.player_visibility` when the caller asks for
+# multi-point body sampling. Values are intentionally kept as a plain dict
+# so callers can extend or override them without subclassing.
+BODY_SAMPLE_OFFSETS: dict[str, awpy.vector.Vector3] = {
+    "feet": awpy.vector.Vector3(0.0, 0.0, 0.0),
+    "pelvis": awpy.vector.Vector3(0.0, 0.0, 32.0),
+    "chest": awpy.vector.Vector3(0.0, 0.0, 48.0),
+    "head": awpy.vector.Vector3(0.0, 0.0, 64.0),
+}
+
+# Default body-sample used by :meth:`VisibilityChecker.player_visibility`
+# when the caller does not pass their own list. Single sample point keeps
+# the call cheap by default.
+DEFAULT_BODY_SAMPLES: tuple[str, ...] = ("chest",)
+
+
+@dataclass
+class VisibilityQuery:
+    """A single visibility check with optional caller-supplied identifiers.
+
+    Passing :class:`VisibilityQuery` objects to
+    :meth:`VisibilityChecker.visibility_info` gives the richest control:
+    any IDs attached here flow through to the matching
+    :class:`VisibilityResult`.
+    """
+
+    start: awpy.vector.Vector3 | tuple | list
+    end: awpy.vector.Vector3 | tuple | list
+    start_id: Any = None
+    end_id: Any = None
+
+
+@dataclass
+class VisibilityResult:
+    """Structured output of a single visibility check.
+
+    ``start`` and ``end`` are normalised to :class:`awpy.vector.Vector3`
+    regardless of the input type so downstream code does not have to
+    handle the union shape.
+    """
+
+    visible: bool
+    start: awpy.vector.Vector3
+    end: awpy.vector.Vector3
+    start_id: Any = None
+    end_id: Any = None
+
+
+@dataclass
+class PlayerVisibilityResult:
+    """Visibility between two players at one moment.
+
+    ``a_to_b`` records whether a line-of-sight ray from ``a_pos`` to
+    ``b_pos`` is unblocked; ``b_to_a`` is the symmetric ray. ``mutual`` is
+    True only when both directions are clear.
+
+    A note on symmetry: the first-pass ray-cast engine is geometrically
+    symmetric, so ``a_to_b`` and ``b_to_a`` always end up equal. The two
+    fields are kept separate so a later extension (view cones, weapon
+    obstruction, smoke / flash occlusion) can diverge the two directions
+    without a breaking API change.
+
+    ``body_samples`` records which body sample points were probed; useful
+    for debugging a False result.
+    """
+
+    a_to_b: bool
+    b_to_a: bool
+    mutual: bool
+    a_pos: awpy.vector.Vector3
+    b_pos: awpy.vector.Vector3
+    a_id: Any = None
+    b_id: Any = None
+    body_samples: tuple[str, ...] = field(default_factory=lambda: DEFAULT_BODY_SAMPLES)
+
+
 class VisibilityChecker:
     """Class for visibility checking in 3D space using a BVH structure."""
 
@@ -731,6 +842,11 @@ class VisibilityChecker:
     ) -> bool:
         """Check if a line segment is visible in the 3D space.
 
+        This is the original single-ray boolean API and its behaviour is
+        unchanged. For structured / batch / player-pair analysis see
+        :meth:`batch_is_visible`, :meth:`visibility_info`,
+        :meth:`mutual_visibility`, and :meth:`player_visibility`.
+
         Args:
             start (awpy.vector.Vector3 | tuple | list): Start point of the line segment.
             end (awpy.vector.Vector3 | tuple | list): End point of the line segment.
@@ -752,6 +868,186 @@ class VisibilityChecker:
 
         # Check for intersections
         return not self._traverse_bvh(self.root, start_vec, direction, distance)
+
+    # -----------------------------------------------------------------
+    # Analysis layer
+    # -----------------------------------------------------------------
+
+    def batch_is_visible(
+        self,
+        pairs: Iterable[
+            tuple[awpy.vector.Vector3 | tuple | list, awpy.vector.Vector3 | tuple | list]
+        ],
+    ) -> list[bool]:
+        """Run :meth:`is_visible` across many point pairs and return a list of booleans.
+
+        This is a convenience wrapper — it loops over ``pairs`` calling
+        :meth:`is_visible` on each. It is NOT a vectorised speed-up yet;
+        future work can replace the body with a numpy / taichi batch ray
+        cast without changing the call-site API.
+
+        Args:
+            pairs: Iterable of ``(start, end)`` tuples / lists. Each entry
+                follows the same input conventions as :meth:`is_visible`.
+
+        Returns:
+            list[bool]: One boolean per input pair, in the same order.
+        """
+        return [self.is_visible(start, end) for start, end in pairs]
+
+    def visibility_info(
+        self,
+        queries: Iterable[
+            VisibilityQuery
+            | tuple[awpy.vector.Vector3 | tuple | list, awpy.vector.Vector3 | tuple | list]
+            | tuple[
+                awpy.vector.Vector3 | tuple | list,
+                awpy.vector.Vector3 | tuple | list,
+                Any,
+                Any,
+            ]
+        ],
+    ) -> list[VisibilityResult]:
+        """Run many visibility checks and return structured results.
+
+        Accepts a mix of input shapes so callers can feed the method
+        whatever is convenient:
+
+        * a :class:`VisibilityQuery` — full control including IDs;
+        * a 2-tuple ``(start, end)`` — no metadata;
+        * a 4-tuple ``(start, end, start_id, end_id)`` — inline IDs.
+
+        Args:
+            queries: Iterable of the above.
+
+        Returns:
+            list[VisibilityResult]: One result per query, in order.
+
+        Raises:
+            TypeError: If an input item does not match any of the
+                supported shapes.
+        """
+        results: list[VisibilityResult] = []
+        for raw in queries:
+            start, end, start_id, end_id = self._unpack_query(raw)
+            start_vec = awpy.vector.Vector3.from_input(start)
+            end_vec = awpy.vector.Vector3.from_input(end)
+            results.append(
+                VisibilityResult(
+                    visible=self.is_visible(start_vec, end_vec),
+                    start=start_vec,
+                    end=end_vec,
+                    start_id=start_id,
+                    end_id=end_id,
+                )
+            )
+        return results
+
+    @staticmethod
+    def _unpack_query(
+        raw: (
+            VisibilityQuery
+            | tuple[awpy.vector.Vector3 | tuple | list, awpy.vector.Vector3 | tuple | list]
+            | tuple[
+                awpy.vector.Vector3 | tuple | list,
+                awpy.vector.Vector3 | tuple | list,
+                Any,
+                Any,
+            ]
+        ),
+    ) -> tuple[Any, Any, Any, Any]:
+        """Normalise a user-supplied query into ``(start, end, start_id, end_id)``."""
+        if isinstance(raw, VisibilityQuery):
+            return raw.start, raw.end, raw.start_id, raw.end_id
+        if isinstance(raw, (tuple, list)):
+            if len(raw) == 2:
+                start, end = raw
+                return start, end, None, None
+            if len(raw) == 4:
+                start, end, start_id, end_id = raw
+                return start, end, start_id, end_id
+        err_msg = (
+            "visibility_info queries must be VisibilityQuery, (start, end), "
+            "or (start, end, start_id, end_id); got: " + repr(raw)
+        )
+        raise TypeError(err_msg)
+
+    def mutual_visibility(
+        self,
+        a: awpy.vector.Vector3 | tuple | list,
+        b: awpy.vector.Vector3 | tuple | list,
+    ) -> bool:
+        """Return True when both ``a→b`` and ``b→a`` are unobstructed.
+
+        The underlying ray-cast engine is geometrically symmetric, so in
+        this first-pass implementation ``mutual_visibility(a, b)`` is
+        equivalent to ``is_visible(a, b)``. The helper exists to give
+        downstream analytics a clear intent hook — later extensions
+        (view cones, weapon obstruction, smoke occlusion) can make the two
+        directions differ without a breaking rename.
+        """
+        return self.is_visible(a, b) and self.is_visible(b, a)
+
+    def player_visibility(
+        self,
+        a_pos: awpy.vector.Vector3 | tuple | list,
+        b_pos: awpy.vector.Vector3 | tuple | list,
+        *,
+        body_samples: Sequence[str] = DEFAULT_BODY_SAMPLES,
+        a_id: Any = None,  # noqa: ANN401 — caller-supplied opaque handle (e.g. steamid).
+        b_id: Any = None,  # noqa: ANN401
+    ) -> PlayerVisibilityResult:
+        """Visibility between two players standing at ``a_pos`` / ``b_pos``.
+
+        Body sampling. Each ``body_samples`` entry must be a key of
+        :data:`BODY_SAMPLE_OFFSETS`. The method adds the corresponding
+        vertical offsets to both feet positions and returns ``True`` if
+        **any** pair of sample points (one from each player) has a clear
+        line of sight. That matches the common "if any body part of A can
+        be seen from any body part of B, they are visible" convention.
+
+        A single-point quick check is still the default (``("chest",)``).
+        Pass e.g. ``("head", "chest", "pelvis")`` for a fuller body probe.
+
+        Args:
+            a_pos: Feet position of player A.
+            b_pos: Feet position of player B.
+            body_samples: Which body sample heights to probe. Must be
+                subset of :data:`BODY_SAMPLE_OFFSETS`.
+            a_id: Optional identifier for A (e.g. steamid).
+            b_id: Optional identifier for B.
+
+        Returns:
+            :class:`PlayerVisibilityResult`.
+
+        Raises:
+            KeyError: If ``body_samples`` contains a name that is not in
+                :data:`BODY_SAMPLE_OFFSETS`.
+        """
+        if not body_samples:
+            body_samples = DEFAULT_BODY_SAMPLES
+
+        a_vec = awpy.vector.Vector3.from_input(a_pos)
+        b_vec = awpy.vector.Vector3.from_input(b_pos)
+
+        a_points = [a_vec + BODY_SAMPLE_OFFSETS[s] for s in body_samples]
+        b_points = [b_vec + BODY_SAMPLE_OFFSETS[s] for s in body_samples]
+
+        a_to_b = any(self.is_visible(a_pt, b_pt) for a_pt in a_points for b_pt in b_points)
+        # Symmetric check is explicit so that any future directional
+        # refinement doesn't silently break the helper's contract.
+        b_to_a = any(self.is_visible(b_pt, a_pt) for a_pt in a_points for b_pt in b_points)
+
+        return PlayerVisibilityResult(
+            a_to_b=a_to_b,
+            b_to_a=b_to_a,
+            mutual=a_to_b and b_to_a,
+            a_pos=a_vec,
+            b_pos=b_vec,
+            a_id=a_id,
+            b_id=b_id,
+            body_samples=tuple(body_samples),
+        )
 
     @staticmethod
     def read_tri_file(tri_file: str | pathlib.Path, buffer_size: int = 1000) -> list[Triangle]:

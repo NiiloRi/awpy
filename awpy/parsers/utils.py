@@ -89,6 +89,35 @@ def rename_columns_with_affix(
     return df.rename(new_columns)
 
 
+def assign_event_id(
+    df: pl.DataFrame,
+    sort_by: list[str],
+    id_col: str = "event_id",
+) -> pl.DataFrame:
+    """Attach a stable, deterministic event-id column to an event DataFrame.
+
+    A canonical ordering is applied before numbering so that the id is
+    reproducible across repeated parses of the same demo. Sort keys that are
+    not present in ``df`` are silently ignored, which keeps this helper robust
+    across the slightly different schemas of different event tables.
+
+    Args:
+        df: The DataFrame to label. Empty frames get an empty ``id_col``.
+        sort_by: Ordered list of columns to sort by before numbering. The
+            final ordering should fully disambiguate rows so the id is
+            deterministic.
+        id_col: Name of the new id column. Defaults to ``"event_id"``.
+
+    Returns:
+        pl.DataFrame: ``df`` with a prepended ``id_col`` of dtype ``UInt32``.
+    """
+    if df.is_empty():
+        return df.with_columns(pl.lit(None, dtype=pl.UInt32).alias(id_col))
+    present_keys = [col for col in sort_by if col in df.columns]
+    ordered = df.sort(present_keys, maintain_order=True) if present_keys else df
+    return ordered.with_row_index(name=id_col)
+
+
 def fix_common_names(df: pl.DataFrame) -> pl.DataFrame:
     """Fixes common column name values and data types.
 

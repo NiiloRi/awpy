@@ -6,56 +6,115 @@ import awpy.constants
 import awpy.demo
 
 
-def calculate_trades(demo: awpy.demo.Demo, trade_length_in_seconds: float = 5.0) -> pl.DataFrame:
-    """Calculates if kills are trades.
+def _build_trade_pairs(kills: pl.DataFrame, trade_ticks: float) -> pl.DataFrame:
+    """Pair each kill with earlier kills that could be the trade target.
 
-    A trade is a kill where the attacker of a player who recently died was
-    killed shortly after the initial victim was killed.
+    For every ``current`` kill we self-join the kills table on ``round_num`` to
+    find ``earlier`` kills that sit inside the trade window and whose attacker
+    matches the current kill's victim. The round boundary is enforced by the
+    inner join on ``round_num``, so trade pairs can never cross rounds.
 
     Args:
-        demo (awpy.demo.Demo): A parsed Demo.
-        trade_length_in_seconds (float, optional): Length of trade time in
-                                                   seconds. Defaults to 5.0.
+        kills: The ``demo.kills`` DataFrame. Must include an ``event_id``
+            column (supplied by :func:`awpy.parsers.utils.assign_event_id`).
+        trade_ticks: Trade window in ticks.
 
     Returns:
-        pl.DataFrame: The input DataFrame with an additional boolean column `was_traded`
-                      indicating whether the kill was traded.
+        pl.DataFrame with one row per candidate trade pair and the columns
+        ``current_event_id``, ``current_tick``, ``earlier_event_id``,
+        ``earlier_tick``.
     """
-    # Calculate trade ticks
+    current_side = kills.select(
+        pl.col("event_id").alias("current_event_id"),
+        pl.col("round_num"),
+        pl.col("tick").alias("current_tick"),
+        pl.col("victim_name").alias("current_victim"),
+    )
+    earlier_side = kills.select(
+        pl.col("event_id").alias("earlier_event_id"),
+        pl.col("round_num"),
+        pl.col("tick").alias("earlier_tick"),
+        pl.col("attacker_name").alias("earlier_attacker"),
+    )
+    return current_side.join(earlier_side, on="round_num", how="inner").filter(
+        (pl.col("earlier_attacker") == pl.col("current_victim"))
+        & (pl.col("earlier_tick") <= pl.col("current_tick"))
+        & (pl.col("earlier_tick") >= pl.col("current_tick") - trade_ticks)
+    )
+
+
+def _select_traded_event_ids(pairs: pl.DataFrame) -> pl.Series:
+    """Collapse trade-pair candidates to the set of traded ``event_id``s.
+
+    For each ``current`` kill we keep only the most recent ``earlier`` kill in
+    its window — matching the behaviour of the previous row-iterated
+    implementation, where ``last_trade_row`` was overwritten until the final
+    match remained. "Most recent" is defined as the highest ``earlier_tick``,
+    broken by the highest ``earlier_event_id``.
+
+    Args:
+        pairs: Output of :func:`_build_trade_pairs`.
+
+    Returns:
+        A Polars Series of ``event_id`` values that should be flagged as
+        traded. The series may contain duplicates when several current kills
+        reach back to the same earlier kill; downstream ``is_in`` handles
+        duplicates natively.
+    """
+    if pairs.is_empty():
+        return pl.Series("earlier_event_id", [], dtype=pl.UInt32)
+    return (
+        pairs.sort(
+            ["current_event_id", "earlier_tick", "earlier_event_id"],
+            descending=[False, True, True],
+        )
+        .group_by("current_event_id", maintain_order=True)
+        .agg(pl.col("earlier_event_id").first())["earlier_event_id"]
+    )
+
+
+def calculate_trades(demo: awpy.demo.Demo, trade_length_in_seconds: float = 5.0) -> pl.DataFrame:
+    """Flag kills that were traded within a fixed time window.
+
+    A kill ``W`` (attacker ``V`` → victim ``X``) is labelled as traded when
+    the attacker of ``W`` (i.e. ``V``) is themselves killed in the same round
+    within ``trade_length_in_seconds``. When ``V`` has several kills inside
+    the window, only the latest one is flagged — mirroring the previous
+    implementation's ``last_trade_row`` overwrite semantics.
+
+    The trade window uses ``demo.tickrate * trade_length_in_seconds`` as its
+    boundary and is inclusive on both ends. Round boundaries are enforced
+    strictly: a trade pair can only exist when both kills share the same
+    ``round_num``.
+
+    Implementation notes:
+        * This is a vectorized Polars implementation. It does not iterate
+          rows in Python (no ``to_dicts()`` / ``iter_rows()`` loops).
+        * Rows are linked by ``kills.event_id`` so the final ``was_traded``
+          flag is attached deterministically, independent of hashmap / set
+          ordering. See :func:`awpy.parsers.utils.assign_event_id`.
+        * The flag carries the same semantic the previous implementation used
+          — specifically, it does **not** require the "trader" to be a
+          teammate of the traded player's victim. Team-aware trade detection
+          is intentionally left for a follow-up phase.
+
+    Args:
+        demo: A parsed :class:`awpy.demo.Demo`. Requires ``demo.kills`` with
+            an ``event_id`` column.
+        trade_length_in_seconds: Trade window size in seconds. Defaults to
+            ``5.0``.
+
+    Returns:
+        pl.DataFrame: The ``demo.kills`` DataFrame augmented with a boolean
+        ``was_traded`` column.
+    """
     trade_ticks = demo.tickrate * trade_length_in_seconds
+    kills = demo.kills
 
-    # Add a row index so we can later mark specific rows
-    kills = demo.kills.with_row_index("row_idx")
-    trade_indices = []
+    pairs = _build_trade_pairs(kills, trade_ticks)
+    traded_event_ids = _select_traded_event_ids(pairs).to_list()
 
-    # Get unique rounds as a list
-    rounds = kills.select("round_num").unique().to_series().to_list()
-
-    # For each round, iterate over kills in that round and check for trade conditions.
-    for r in rounds:
-        kills_round = kills.filter(pl.col("round_num") == r)
-        # Convert the round's DataFrame to dictionaries for row-wise iteration.
-        for row in kills_round.to_dicts():
-            tick = row["tick"]
-            victim_name = row["victim_name"]
-            # Filter kills in the trade window for this round.
-            kills_in_window = kills_round.filter((pl.col("tick") >= (tick - trade_ticks)) & (pl.col("tick") <= tick))
-            # Get the list of attacker names in the window.
-            attacker_names = kills_in_window.select("attacker_name").to_series().to_list()
-            if victim_name in attacker_names:
-                last_trade_row = None
-                # Iterate over the window rows to get the last kill where the attacker equals the victim.
-                for win_row in kills_in_window.to_dicts():
-                    if win_row["attacker_name"] == victim_name:
-                        last_trade_row = win_row["row_idx"]
-                if last_trade_row is not None:
-                    trade_indices.append(last_trade_row)
-
-    # Mark rows whose row_idx is in our trade_indices list.
-    trade_set = set(trade_indices)
-    kills = kills.with_columns(pl.col("row_idx").is_in(list(trade_set)).alias("was_traded"))
-    # Drop the temporary row index column.
-    return kills.drop("row_idx")
+    return kills.with_columns(pl.col("event_id").is_in(traded_event_ids).alias("was_traded"))
 
 
 def kast(demo: awpy.demo.Demo, trade_length_in_seconds: float = 3.0) -> pl.DataFrame:
