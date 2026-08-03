@@ -1,6 +1,11 @@
 [project]
 name = "awpy"
-version = "2.0.2"
+# Local version identifier (PEP 440): this fork adds awpy.awp, awpy.phases
+# and awpy.analytics.* on top of upstream 2.0.2. Reporting plain "2.0.2"
+# made the fork indistinguishable from upstream, so pip would treat an
+# installed upstream awpy as satisfying the requirement and silently skip
+# installing the fork. Bump the ".N" when the fork itself changes.
+version = "2.0.2+fork.1"
 description = "Counter-Strike 2 demo parsing, analysis and visualization"
 readme = "README.md"
 authors = [
